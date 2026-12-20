@@ -42,7 +42,13 @@ pub fn parse_actions(raw: &str) -> Result<Vec<AgentAction>> {
         .trim_end_matches("```")
         .trim();
 
-    let parsed: ActionResponse = serde_json::from_str(trimmed)
+    let repaired = trimmed
+        .replace(",y\":", ",\"y\":")
+        .replace(",x\":", ",\"x\":")
+        .replace(" y\":", " \"y\":")
+        .replace(" x\":", " \"x\":");
+
+    let parsed: ActionResponse = serde_json::from_str(&repaired)
         .with_context(|| format!("Failed to parse AgentAction(s) from: {trimmed}"))?;
 
     let mut list = match parsed {
@@ -344,7 +350,7 @@ const SYSTEM_PROMPT: &str = concat!(
     "You receive a downscaled screenshot AND a list of visible Windows UI Automation elements with exact [0..1000] coordinates. ",
     "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 steps).\n",
     "Rules:\n",
-    "1. ALWAYS prefer using the mouse cursor (click / double_click) on visible UI elements (taskbar icons, Minimize '-', browser address bar, search boxes, video thumbnails) rather than blind keyboard shortcuts like Win+R.\n",
+    "1. ALWAYS use the mouse cursor (click / double_click) on visible UI elements (Minimize '-', taskbar Chrome icon, Start button, browser address bar, search boxes, video thumbnails). NEVER use Win+D or Win+R.\n",
     "2. NEVER type text into a window unless you just clicked the target input/window or can clearly see it is focused. If a chat/IDE window is blocking the desktop, click its Minimize ('-') button first.\n",
     "3. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, taskbar items, links, or search bars.\n",
     "4. To open YouTube or search: click Chrome on the taskbar (or desktop), click the address bar or YouTube search box, then type the URL/query + \\n. Once results appear, click the first video thumbnail/title.\n",

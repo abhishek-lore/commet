@@ -245,14 +245,13 @@ pub fn hotkey(keys: &[String]) -> Result<()> {
         .map(|k| parse_vk(k))
         .collect::<Result<Vec<_>>>()?;
 
-    let mut inputs = Vec::with_capacity(vks.len() * 2);
     for &vk in &vks {
         let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
         let mut flags = Default::default();
         if is_extended_vk(vk) {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
-        inputs.push(INPUT {
+        send_inputs(&[INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
@@ -263,7 +262,8 @@ pub fn hotkey(keys: &[String]) -> Result<()> {
                     dwExtraInfo: 0,
                 },
             },
-        });
+        }])?;
+        std::thread::sleep(std::time::Duration::from_millis(12));
     }
     for &vk in vks.iter().rev() {
         let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) as u16 };
@@ -271,7 +271,7 @@ pub fn hotkey(keys: &[String]) -> Result<()> {
         if is_extended_vk(vk) {
             flags |= KEYEVENTF_EXTENDEDKEY;
         }
-        inputs.push(INPUT {
+        send_inputs(&[INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
@@ -282,9 +282,10 @@ pub fn hotkey(keys: &[String]) -> Result<()> {
                     dwExtraInfo: 0,
                 },
             },
-        });
+        }])?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    send_inputs(&inputs)
+    Ok(())
 }
 
 fn parse_vk(name: &str) -> Result<VIRTUAL_KEY> {
