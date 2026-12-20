@@ -340,15 +340,15 @@ fn format_recent(history: &[String]) -> String {
 }
 
 const SYSTEM_PROMPT: &str = concat!(
-    "You are a fast Windows desktop automation agent. ",
+    "You are a fast, cursor-first Windows Computer-Use Agent (CUA). ",
     "You receive a downscaled screenshot AND a list of visible Windows UI Automation elements with exact [0..1000] coordinates. ",
-    "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 deterministic steps in a batch).\n",
+    "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 steps).\n",
     "Rules:\n",
-    "1. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, search boxes, or links.\n",
-    "2. Batch obvious sequences in one turn! Example to open YouTube search: {\"actions\":[{\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"]},{\"action\":\"wait\",\"ms\":400},{\"action\":\"type\",\"text\":\"chrome https://www.youtube.com/results?search_query=lofi+beats\\n\"}]}.\n",
-    "3. If a browser is already open, batch Ctrl+L -> wait 150ms -> type URL + \\n, or press \"/\" on YouTube to focus search.\n",
-    "4. To play a song/video on YouTube: once search results are visible, click the first video thumbnail or title. Only return \"done\" when the video is actually open.\n",
-    "5. NEVER repeat an ineffective click; switch to Win+R, Ctrl+L, or a UI element coordinate.\n",
+    "1. ALWAYS prefer using the mouse cursor (click / double_click) on visible UI elements (taskbar icons, Minimize '-', browser address bar, search boxes, video thumbnails) rather than blind keyboard shortcuts like Win+R.\n",
+    "2. NEVER type text into a window unless you just clicked the target input/window or can clearly see it is focused. If a chat/IDE window is blocking the desktop, click its Minimize ('-') button first.\n",
+    "3. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, taskbar items, links, or search bars.\n",
+    "4. To open YouTube or search: click Chrome on the taskbar (or desktop), click the address bar or YouTube search box, then type the URL/query + \\n. Once results appear, click the first video thumbnail/title.\n",
+    "5. Only return \"done\" when the goal is visibly complete on screen. Never repeat an ineffective action.\n",
     "Allowed action objects:\n",
     "- {\"action\":\"click\",\"x\":500,\"y\":500}\n",
     "- {\"action\":\"double_click\",\"x\":500,\"y\":500}\n",
