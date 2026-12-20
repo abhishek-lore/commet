@@ -2,6 +2,7 @@ mod agent;
 mod capture;
 mod input;
 mod overlay;
+mod uia;
 mod vision;
 mod voice;
 

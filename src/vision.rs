@@ -27,6 +27,35 @@ pub enum AgentAction {
     Done { summary: String },
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ActionResponse {
+    Batch { actions: Vec<AgentAction> },
+    Single(AgentAction),
+}
+
+pub fn parse_actions(raw: &str) -> Result<Vec<AgentAction>> {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let parsed: ActionResponse = serde_json::from_str(trimmed)
+        .with_context(|| format!("Failed to parse AgentAction(s) from: {trimmed}"))?;
+
+    let mut list = match parsed {
+        ActionResponse::Batch { actions } => actions,
+        ActionResponse::Single(a) => vec![a],
+    };
+    if list.is_empty() {
+        bail!("Model returned an empty actions list");
+    }
+    list.truncate(5);
+    Ok(list)
+}
+
 pub enum VisionClient {
     Http(HttpVisionClient),
     WebSocket(WsVisionClient),
@@ -43,15 +72,16 @@ impl VisionClient {
         ))
     }
 
-    pub async fn next_action(
+    pub async fn next_actions(
         &self,
         goal: &str,
         jpeg_bytes: &[u8],
+        ui_tree: &str,
         history: &[String],
-    ) -> Result<AgentAction> {
+    ) -> Result<Vec<AgentAction>> {
         match self {
-            Self::Http(c) => c.next_action(goal, jpeg_bytes, history).await,
-            Self::WebSocket(c) => c.next_action(goal, jpeg_bytes, history).await,
+            Self::Http(c) => c.next_actions(goal, jpeg_bytes, ui_tree, history).await,
+            Self::WebSocket(c) => c.next_actions(goal, jpeg_bytes, ui_tree, history).await,
         }
     }
 }
@@ -81,42 +111,29 @@ impl HttpVisionClient {
         })
     }
 
-    pub async fn next_action(
+    pub async fn next_actions(
         &self,
         goal: &str,
         jpeg_bytes: &[u8],
+        ui_tree: &str,
         history: &[String],
-    ) -> Result<AgentAction> {
+    ) -> Result<Vec<AgentAction>> {
         let b64 = BASE64.encode(jpeg_bytes);
         let data_url = format!("data:image/jpeg;base64,{b64}");
-        let recent = format_recent(history);
-
-        let repeat_hint = if history.len() >= 2
-            && history[history.len() - 1] == history[history.len() - 2]
-        {
-            "\nWARNING: You repeated the exact same action twice with no progress. Pick a DIFFERENT approach (e.g. Win+R with URL, or Ctrl+L to focus browser address bar)."
-        } else {
-            ""
-        };
+        let prompt_text = build_user_prompt(goal, ui_tree, history);
 
         let body = json!({
             "model": self.model,
             "temperature": 0.0,
-            "max_tokens": 120,
+            "max_tokens": 220,
             "response_format": { "type": "json_object" },
             "messages": [
                 { "role": "system", "content": SYSTEM_PROMPT },
                 {
                     "role": "user",
                     "content": [
-                        {
-                            "type": "text",
-                            "text": format!("Goal: {goal}\nRecent actions: {recent}{repeat_hint}")
-                        },
-                        {
-                            "type": "image_url",
-                            "image_url": { "url": data_url }
-                        }
+                        { "type": "text", "text": prompt_text },
+                        { "type": "image_url", "image_url": { "url": data_url } }
                     ]
                 }
             ]
@@ -139,10 +156,7 @@ impl HttpVisionClient {
             .as_str()
             .context("Missing choices[0].message.content in response")?;
 
-        let action: AgentAction = serde_json::from_str(content.trim())
-            .with_context(|| format!("Failed to parse AgentAction from: {content}"))?;
-
-        Ok(action)
+        parse_actions(content)
     }
 }
 
@@ -152,55 +166,108 @@ pub struct WsVisionClient {
     ws_url: String,
     api_key: String,
     model: String,
+    is_gemini_live: bool,
     stream: Mutex<WsStream>,
 }
 
 impl WsVisionClient {
     pub async fn connect(ws_url: String, api_key: String, model: String) -> Result<Self> {
-        let stream = Self::dial(&ws_url, &api_key).await?;
+        let is_gemini_live = ws_url.contains("BidiGenerateContent");
+        let stream = Self::dial(&ws_url, &api_key, &model, is_gemini_live).await?;
         Ok(Self {
             ws_url,
             api_key,
             model,
+            is_gemini_live,
             stream: Mutex::new(stream),
         })
     }
 
-    async fn dial(ws_url: &str, api_key: &str) -> Result<WsStream> {
+    async fn dial(
+        ws_url: &str,
+        api_key: &str,
+        model: &str,
+        is_gemini_live: bool,
+    ) -> Result<WsStream> {
         let mut req = ws_url
             .into_client_request()
             .context("Invalid WebSocket URL")?;
-        if !api_key.is_empty() {
+        if !api_key.is_empty() && !is_gemini_live {
             let val = HeaderValue::from_str(&format!("Bearer {api_key}"))
                 .context("Invalid API key header")?;
             req.headers_mut().insert("Authorization", val);
         }
-        let (stream, _) = connect_async(req)
+        let (mut stream, _) = connect_async(req)
             .await
             .context("Failed to connect to WebSocket vision server")?;
+
+        if is_gemini_live {
+            let model_path = if model.starts_with("models/") {
+                model.to_string()
+            } else {
+                format!("models/{model}")
+            };
+            let setup = json!({
+                "setup": {
+                    "model": model_path,
+                    "generationConfig": {
+                        "responseModalities": ["TEXT"],
+                        "temperature": 0.0
+                    },
+                    "systemInstruction": {
+                        "parts": [{ "text": SYSTEM_PROMPT }]
+                    }
+                }
+            })
+            .to_string();
+            stream
+                .send(Message::Text(setup.into()))
+                .await
+                .context("Failed to send Gemini Live setup")?;
+        }
+
         Ok(stream)
     }
 
-    pub async fn next_action(
+    pub async fn next_actions(
         &self,
         goal: &str,
         jpeg_bytes: &[u8],
+        ui_tree: &str,
         history: &[String],
-    ) -> Result<AgentAction> {
+    ) -> Result<Vec<AgentAction>> {
         let b64 = BASE64.encode(jpeg_bytes);
-        let msg = json!({
-            "type": "vision_step",
-            "model": self.model,
-            "goal": goal,
-            "recent": format_recent(history),
-            "image_jpeg_base64": b64,
-        })
-        .to_string();
+        let prompt_text = build_user_prompt(goal, ui_tree, history);
+
+        let msg = if self.is_gemini_live {
+            json!({
+                "clientContent": {
+                    "turns": [{
+                        "role": "user",
+                        "parts": [
+                            { "inlineData": { "mimeType": "image/jpeg", "data": b64 } },
+                            { "text": prompt_text }
+                        ]
+                    }],
+                    "turnComplete": true
+                }
+            })
+            .to_string()
+        } else {
+            json!({
+                "type": "vision_step",
+                "model": self.model,
+                "goal": goal,
+                "ui_tree": ui_tree,
+                "recent": format_recent(history),
+                "image_jpeg_base64": b64,
+            })
+            .to_string()
+        };
 
         let mut guard = self.stream.lock().await;
         if let Err(err) = guard.send(Message::Text(msg.clone().into())).await {
-            // Reconnect once if the persistent socket dropped.
-            *guard = Self::dial(&self.ws_url, &self.api_key)
+            *guard = Self::dial(&self.ws_url, &self.api_key, &self.model, self.is_gemini_live)
                 .await
                 .with_context(|| format!("WebSocket reconnect failed after send error: {err}"))?;
             guard
@@ -209,13 +276,28 @@ impl WsVisionClient {
                 .context("WebSocket send failed after reconnect")?;
         }
 
+        let mut live_text = String::new();
         while let Some(frame) = guard.next().await {
             let frame = frame.context("WebSocket receive error")?;
             match frame {
                 Message::Text(txt) => {
-                    let action: AgentAction = serde_json::from_str(txt.trim())
-                        .with_context(|| format!("Invalid AgentAction JSON from WS: {txt}"))?;
-                    return Ok(action);
+                    if !self.is_gemini_live {
+                        return parse_actions(&txt);
+                    }
+                    let val: serde_json::Value =
+                        serde_json::from_str(&txt).context("Invalid Gemini Live JSON")?;
+                    if let Some(parts) = val["serverContent"]["modelTurn"]["parts"].as_array() {
+                        for p in parts {
+                            if let Some(t) = p["text"].as_str() {
+                                live_text.push_str(t);
+                            }
+                        }
+                    }
+                    if val["serverContent"]["turnComplete"].as_bool() == Some(true)
+                        && !live_text.trim().is_empty()
+                    {
+                        return parse_actions(&live_text);
+                    }
                 }
                 Message::Close(_) => bail!("WebSocket server closed the connection"),
                 _ => continue,
@@ -224,6 +306,22 @@ impl WsVisionClient {
 
         bail!("WebSocket stream ended unexpectedly")
     }
+}
+
+fn build_user_prompt(goal: &str, ui_tree: &str, history: &[String]) -> String {
+    let recent = format_recent(history);
+    let repeat_hint = if history.len() >= 2 && history[history.len() - 1] == history[history.len() - 2]
+    {
+        "\nWARNING: You repeated the exact same action twice with no progress. Pick a DIFFERENT approach (e.g. Win+R with URL, Ctrl+L, or click an exact UI element)."
+    } else {
+        ""
+    };
+    let uia_section = if ui_tree.is_empty() {
+        String::new()
+    } else {
+        format!("\nVisible UI elements (exact normalized [x,y]):\n{ui_tree}")
+    };
+    format!("Goal: {goal}\nRecent actions: {recent}{uia_section}{repeat_hint}")
 }
 
 fn format_recent(history: &[String]) -> String {
@@ -243,16 +341,15 @@ fn format_recent(history: &[String]) -> String {
 
 const SYSTEM_PROMPT: &str = concat!(
     "You are a fast Windows desktop automation agent. ",
-    "Inspect the current screenshot carefully before acting, and return ONLY a single JSON object ",
-    "representing the next action. Coordinates x and y are normalized in [0, 1000] ",
-    "where (0,0) is top-left and (1000,1000) is bottom-right.\n",
+    "You receive a downscaled screenshot AND a list of visible Windows UI Automation elements with exact [0..1000] coordinates. ",
+    "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 deterministic steps in a batch).\n",
     "Rules:\n",
-    "1. Do NOT type text until the target window/dialog/input is visibly open and focused.\n",
-    "2. To open a website or search fast: if Chrome is NOT open, press Win+R ({\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"]}), then type \"chrome https://www.youtube.com/results?search_query=your+query\\n\".\n",
-    "3. If a browser IS already open, press Ctrl+L ({\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"l\"]}) to focus the address bar, or press \"/\" on YouTube to focus YouTube's search bar, then type the query + \\n.\n",
-    "4. To play a song/video on YouTube: once search results are visible on screen, click directly on the center of the first video thumbnail or title. Do NOT return \"done\" until the video/song is actually open and playing.\n",
-    "5. If a page is still loading, return {\"action\":\"wait\",\"ms\":1000}. NEVER repeat the exact same click if it had no effect.\n",
-    "Allowed JSON formats:\n",
+    "1. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, search boxes, or links.\n",
+    "2. Batch obvious sequences in one turn! Example to open YouTube search: {\"actions\":[{\"action\":\"hotkey\",\"keys\":[\"win\",\"r\"]},{\"action\":\"wait\",\"ms\":400},{\"action\":\"type\",\"text\":\"chrome https://www.youtube.com/results?search_query=lofi+beats\\n\"}]}.\n",
+    "3. If a browser is already open, batch Ctrl+L -> wait 150ms -> type URL + \\n, or press \"/\" on YouTube to focus search.\n",
+    "4. To play a song/video on YouTube: once search results are visible, click the first video thumbnail or title. Only return \"done\" when the video is actually open.\n",
+    "5. NEVER repeat an ineffective click; switch to Win+R, Ctrl+L, or a UI element coordinate.\n",
+    "Allowed action objects:\n",
     "- {\"action\":\"click\",\"x\":500,\"y\":500}\n",
     "- {\"action\":\"double_click\",\"x\":500,\"y\":500}\n",
     "- {\"action\":\"right_click\",\"x\":500,\"y\":500}\n",
