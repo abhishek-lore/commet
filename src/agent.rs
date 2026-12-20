@@ -149,6 +149,10 @@ pub async fn run_loop(cfg: AgentConfig, vision: &VisionClient, hud: &HudHandle) 
                         ActionKind::Other
                     };
                 }
+                AgentAction::Launch { target, args } => {
+                    input::launch_target(target, args.as_deref())?;
+                    last_action_was_batch_end = ActionKind::Navigate;
+                }
                 AgentAction::Wait { ms } => {
                     sleep(Duration::from_millis(*ms)).await;
                     last_action_was_batch_end = ActionKind::Other;
@@ -214,6 +218,7 @@ fn describe_action(action: &AgentAction) -> String {
         AgentAction::Scroll { delta } => format!("Scroll ({delta})"),
         AgentAction::Type { text } => format!("Type: \"{text}\""),
         AgentAction::Hotkey { keys } => format!("Hotkey: {}", keys.join("+")),
+        AgentAction::Launch { target, .. } => format!("Launch: {target}"),
         AgentAction::Wait { ms } => format!("Wait {ms}ms"),
         AgentAction::Done { summary } => format!("Done: {summary}"),
     }

@@ -15,9 +15,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HOME, VK_LEFT, VK_LWIN, VK_MENU,
     VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
+use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage, HHOOK,
-    KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
+    KBDLLHOOKSTRUCT, MSG, SW_SHOWNORMAL, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN,
 };
 
 static KILL_SWITCH_TRIGGERED: AtomicBool = AtomicBool::new(false);
@@ -221,6 +222,33 @@ pub fn type_text(text: &str) -> Result<()> {
         return Ok(());
     }
     send_inputs(&inputs)
+}
+
+pub fn launch_target(target: &str, args: Option<&str>) -> Result<()> {
+    let op: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+    let params: Option<Vec<u16>> = args
+        .filter(|a| !a.trim().is_empty())
+        .map(|a| a.encode_utf16().chain(Some(0)).collect());
+
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            windows::core::PCWSTR(op.as_ptr()),
+            windows::core::PCWSTR(file.as_ptr()),
+            params
+                .as_ref()
+                .map(|p| windows::core::PCWSTR(p.as_ptr()))
+                .unwrap_or(windows::core::PCWSTR::null()),
+            windows::core::PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+
+    if (hinst.0 as isize) <= 32 {
+        bail!("ShellExecuteW failed to launch '{target}' (code {})", hinst.0 as isize);
+    }
+    Ok(())
 }
 
 fn is_extended_vk(vk: VIRTUAL_KEY) -> bool {

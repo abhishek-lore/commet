@@ -23,6 +23,7 @@ pub enum AgentAction {
     Scroll { delta: i32 },
     Type { text: String },
     Hotkey { keys: Vec<String> },
+    Launch { target: String, #[serde(default)] args: Option<String> },
     Wait { ms: u64 },
     Done { summary: String },
 }
@@ -350,8 +351,8 @@ const SYSTEM_PROMPT: &str = concat!(
     "You receive a downscaled screenshot AND a list of visible Windows UI Automation elements with exact [0..1000] coordinates. ",
     "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 steps).\n",
     "Rules:\n",
-    "1. ALWAYS use the mouse cursor (click / double_click) on visible UI elements (Minimize '-', taskbar Chrome icon, Start button, browser address bar, search boxes, video thumbnails). NEVER use Win+D or Win+R.\n",
-    "2. NEVER type text into a window unless you just clicked the target input/window or can clearly see it is focused. If a chat/IDE window is blocking the desktop, click its Minimize ('-') button first.\n",
+    "1. ALWAYS use the mouse cursor (click / double_click) on visible UI elements (Minimize '-', taskbar Chrome icon, browser address bar, search boxes, video thumbnails). NEVER use Win+D or Win+R.\n",
+    "2. If an app or URL is NOT visible on the desktop or taskbar, use {\"action\":\"launch\",\"target\":\"chrome\",\"args\":\"https://...\"} (or \"notepad\", \"calc\", etc.) to open it directly, then use the mouse cursor to interact with it.\n",
     "3. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, taskbar items, links, or search bars.\n",
     "4. To open YouTube or search: click Chrome on the taskbar (or desktop), click the address bar or YouTube search box, then type the URL/query + \\n. Once results appear, click the first video thumbnail/title.\n",
     "5. Only return \"done\" when the goal is visibly complete on screen. Never repeat an ineffective action.\n",
@@ -363,6 +364,7 @@ const SYSTEM_PROMPT: &str = concat!(
     "- {\"action\":\"scroll\",\"delta\":-3}\n",
     "- {\"action\":\"type\",\"text\":\"hello\"}\n",
     "- {\"action\":\"hotkey\",\"keys\":[\"ctrl\",\"c\"]}\n",
+    "- {\"action\":\"launch\",\"target\":\"chrome\",\"args\":\"https://www.youtube.com\"}\n",
     "- {\"action\":\"wait\",\"ms\":1000}\n",
     "- {\"action\":\"done\",\"summary\":\"completed\"}"
 );
