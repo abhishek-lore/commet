@@ -175,8 +175,8 @@ impl VadState {
             self.silence_frames += 1;
             self.append_resampled(&mono);
             // ~600ms hangover depending on callback size; ~20-35 callbacks
-            if self.silence_frames >= 25 {
-                if self.speech_frames >= 8 && self.buffer_16k.len() >= (TARGET_SAMPLE_RATE as usize / 2) {
+            if self.silence_frames >= 40 {
+                if self.speech_frames >= 10 && self.buffer_16k.len() >= (TARGET_SAMPLE_RATE as usize / 2) {
                     let wav = encode_wav_16k_mono(&self.buffer_16k);
                     let _ = self.tx.send(wav);
                 }
@@ -252,7 +252,7 @@ pub async fn transcribe_wav(
         "messages": [
             {
                 "role": "system",
-                "content": "Transcribe the user's spoken Windows desktop command verbatim. If it is background chatter or noise with no command, reply with EMPTY."
+                "content": "Transcribe the user's spoken Windows desktop command clearly and concisely. Fix obvious speech stutters. If it is background chatter, noise, or an incomplete fragment with no clear command, reply with EMPTY."
             },
             {
                 "role": "user",

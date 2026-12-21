@@ -43,11 +43,16 @@ pub fn parse_actions(raw: &str) -> Result<Vec<AgentAction>> {
         .trim_end_matches("```")
         .trim();
 
-    let repaired = trimmed
+    let mut repaired = trimmed
         .replace(",y\":", ",\"y\":")
         .replace(",x\":", ",\"x\":")
         .replace(" y\":", " \"y\":")
         .replace(" x\":", " \"x\":");
+
+    // Strip a stray extra trailing '}' if the model double-closed a JSON object.
+    while repaired.ends_with("}}") && !repaired.contains("\"actions\"") {
+        repaired.pop();
+    }
 
     let parsed: ActionResponse = serde_json::from_str(&repaired)
         .with_context(|| format!("Failed to parse AgentAction(s) from: {trimmed}"))?;
@@ -352,7 +357,7 @@ const SYSTEM_PROMPT: &str = concat!(
     "Return ONLY valid JSON: either a single action object OR {\"actions\":[...]} (up to 4 steps).\n",
     "Rules:\n",
     "1. ALWAYS use the mouse cursor (click / double_click) on visible UI elements (Minimize '-', taskbar Chrome icon, browser address bar, search boxes, video thumbnails). NEVER use Win+D or Win+R.\n",
-    "2. If an app or URL is NOT visible on the desktop or taskbar, use {\"action\":\"launch\",\"target\":\"chrome\",\"args\":\"https://...\"} (or \"notepad\", \"calc\", etc.) to open it directly, then use the mouse cursor to interact with it.\n",
+    "2. ONLY use {\"action\":\"launch\",...} if the app is NOT already open on screen. If Chrome is already open, click the address bar (or press Ctrl+L) and type the URL instead—do NOT call launch again and open extra tabs.\n",
     "3. Prefer exact @(x,y) coordinates from the Visible UI elements list when clicking buttons, taskbar items, links, or search bars.\n",
     "4. To open YouTube or search: click Chrome on the taskbar (or desktop), click the address bar or YouTube search box, then type the URL/query + \\n. Once results appear, click the first video thumbnail/title.\n",
     "5. Only return \"done\" when the goal is visibly complete on screen. Never repeat an ineffective action.\n",
