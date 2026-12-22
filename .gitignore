@@ -1,4 +1,12 @@
 /target/
 **/*.rs.bk
 .env
+.env.*
+!.env.example
 *.log
+# Local app settings / credentials (including API keys)
+commet-config.json
+config.json
+config.local.json
+*.pem
+*.key

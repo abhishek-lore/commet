@@ -3,6 +3,11 @@ use fast_image_resize as fr;
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
 use std::io::Cursor;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tracing::warn;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
@@ -138,111 +143,263 @@ impl DxgiCapturer {
 
     /// Captures the latest frame if the screen changed within `timeout_ms`.
     /// Returns `Ok(None)` when no new frame was produced (zero-waste idle skip).
+    ///
+    /// The first frame handed out right after `DuplicateOutput` is created is
+    /// often entirely black (DWM hasn't composed the desktop into the
+    /// duplication surface yet). Serving that frame made Step 1 of an agent run
+    /// completely blind, so we re-acquire until real pixels arrive.
     pub fn capture_jpeg(&mut self, timeout_ms: u32) -> Result<Option<CapturedFrame>> {
-        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
-        let mut resource = None;
+        const MAX_BLACK_RETRIES: usize = 6;
 
-        let acquire_res = unsafe {
-            self.duplication
-                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
-        };
+        for attempt in 0..MAX_BLACK_RETRIES {
+            let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource = None;
 
-        if let Err(err) = acquire_res {
-            if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
-                return Ok(None);
+            let acquire_res = unsafe {
+                self.duplication
+                    .AcquireNextFrame(timeout_ms, &mut frame_info, &mut resource)
+            };
+
+            if let Err(err) = acquire_res {
+                if err.code() == DXGI_ERROR_WAIT_TIMEOUT {
+                    return Ok(None);
+                }
+                if err.code() == DXGI_ERROR_ACCESS_LOST {
+                    self.staging = None;
+                    self.duplication = Self::create_duplication(&self.device)?;
+                    return Ok(None);
+                }
+                return Err(err).context("AcquireNextFrame failed");
             }
-            if err.code() == DXGI_ERROR_ACCESS_LOST {
-                self.staging = None;
-                self.duplication = Self::create_duplication(&self.device)?;
-                return Ok(None);
+
+            // Always release the DXGI frame before returning.
+            let copy_result = (|| -> Result<()> {
+                let res = resource.context("Acquired DXGI resource was null")?;
+                let frame_tex: ID3D11Texture2D =
+                    res.cast().context("Cast resource to ID3D11Texture2D")?;
+                let staging = self.ensure_staging(self.native_width, self.native_height)?;
+
+                unsafe {
+                    self.context.CopyResource(&staging, &frame_tex);
+                }
+
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                unsafe {
+                    self.context
+                        .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                        .context("Map staging texture failed")?;
+                }
+
+                let w = self.native_width as usize;
+                let h = self.native_height as usize;
+                let pitch = mapped.RowPitch as usize;
+                let needed = w * h * 3;
+                if self.rgb_buf.len() != needed {
+                    self.rgb_buf.resize(needed, 0);
+                }
+
+                unsafe {
+                    let src_base = mapped.pData as *const u8;
+                    for y in 0..h {
+                        let row = std::slice::from_raw_parts(src_base.add(y * pitch), w * 4);
+                        let dst_row = &mut self.rgb_buf[y * w * 3..(y + 1) * w * 3];
+                        for x in 0..w {
+                            // BGRA -> RGB
+                            dst_row[x * 3] = row[x * 4 + 2];
+                            dst_row[x * 3 + 1] = row[x * 4 + 1];
+                            dst_row[x * 3 + 2] = row[x * 4];
+                        }
+                    }
+                    self.context.Unmap(&staging, 0);
+                }
+
+                Ok(())
+            })();
+
+            unsafe {
+                let _ = self.duplication.ReleaseFrame();
             }
-            return Err(err).context("AcquireNextFrame failed");
+
+            copy_result?;
+
+            // Retry internally when the capture surface is entirely black.
+            if attempt + 1 < MAX_BLACK_RETRIES && !self.rgb_buf.iter().any(|&b| b > 2) {
+                continue;
+            }
+
+            let src_image = fr::images::ImageRef::new(
+                self.native_width,
+                self.native_height,
+                &self.rgb_buf,
+                fr::PixelType::U8x3,
+            )
+            .context("Create source image ref")?;
+
+            let resize_opts = fr::ResizeOptions::new()
+                .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear));
+            self.resizer
+                .resize(&src_image, &mut self.dst_image, Some(&resize_opts))
+                .context("SIMD image resize failed")?;
+
+            self.jpeg_buf.clear();
+            {
+                let mut cursor = Cursor::new(&mut self.jpeg_buf);
+                let mut encoder = JpegEncoder::new_with_quality(&mut cursor, self.jpeg_quality);
+                encoder
+                    .encode(
+                        self.dst_image.buffer(),
+                        self.target_width,
+                        self.target_height,
+                        ExtendedColorType::Rgb8,
+                    )
+                    .context("JPEG encode failed")?;
+            }
+
+            return Ok(Some(CapturedFrame {
+                jpeg_bytes: self.jpeg_buf.clone(),
+                native_width: self.native_width,
+                native_height: self.native_height,
+                scaled_width: self.target_width,
+                scaled_height: self.target_height,
+            }));
         }
 
-        // Always release the DXGI frame before returning.
-        let copy_result = (|| -> Result<()> {
-            let res = resource.context("Acquired DXGI resource was null")?;
-            let frame_tex: ID3D11Texture2D = res.cast().context("Cast resource to ID3D11Texture2D")?;
-            let staging = self.ensure_staging(self.native_width, self.native_height)?;
+        Ok(None)
+    }
+}
 
-            unsafe {
-                self.context.CopyResource(&staging, &frame_tex);
-            }
+/// Snapshot of the latest change-gated desktop frame (seq increments on every new frame).
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct FrameSnapshot {
+    pub jpeg_bytes: Vec<u8>,
+    pub seq: u64,
+    pub captured_at: Instant,
+}
 
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            unsafe {
-                self.context
-                    .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                    .context("Map staging texture failed")?;
-            }
+struct StreamState {
+    latest: Option<FrameSnapshot>,
+    seq: u64,
+}
 
-            let w = self.native_width as usize;
-            let h = self.native_height as usize;
-            let pitch = mapped.RowPitch as usize;
-            let needed = w * h * 3;
-            if self.rgb_buf.len() != needed {
-                self.rgb_buf.resize(needed, 0);
-            }
+/// Continuous live desktop stream: captures at up to `fps` but only publishes a
+/// new frame when the screen actually changed, plus a 1.5s heartbeat so the model
+/// always gets a fresh observation without wasting tokens on duplicate frames.
+pub struct ContinuousFrameStream {
+    state: Arc<Mutex<StreamState>>,
+    running: Arc<AtomicBool>,
+}
 
-            unsafe {
-                let src_base = mapped.pData as *const u8;
-                for y in 0..h {
-                    let row = std::slice::from_raw_parts(src_base.add(y * pitch), w * 4);
-                    let dst_row = &mut self.rgb_buf[y * w * 3..(y + 1) * w * 3];
-                    for x in 0..w {
-                        // BGRA -> RGB
-                        dst_row[x * 3] = row[x * 4 + 2];
-                        dst_row[x * 3 + 1] = row[x * 4 + 1];
-                        dst_row[x * 3 + 2] = row[x * 4];
+impl ContinuousFrameStream {
+    pub fn start(target_width: u32, target_height: u32, jpeg_quality: u8, fps: u64) -> Self {
+        const HEARTBEAT: Duration = Duration::from_millis(1500);
+        let state = Arc::new(Mutex::new(StreamState {
+            latest: None,
+            seq: 0,
+        }));
+        let running = Arc::new(AtomicBool::new(true));
+        let thread_state = Arc::clone(&state);
+        let thread_running = Arc::clone(&running);
+        let interval = Duration::from_millis((1000 / fps.max(1)).max(40));
+
+        std::thread::spawn(move || {
+            let mut cap: Option<DxgiCapturer> = None;
+            let mut last_signature: Option<u64> = None;
+            let mut last_emit = Instant::now();
+            let mut last_jpeg: Option<Vec<u8>> = None;
+            let mut last_changed = false;
+
+            while thread_running.load(Ordering::Relaxed) {
+                if cap.is_none() {
+                    match DxgiCapturer::new(target_width, target_height, jpeg_quality) {
+                        Ok(c) => cap = Some(c),
+                        Err(err) => {
+                            warn!("Continuous capture init failed: {err}");
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
                     }
                 }
-                self.context.Unmap(&staging, 0);
+
+                match cap.as_mut().unwrap().capture_jpeg(100) {
+                    Ok(Some(frame)) => {
+                        let signature = frame_signature(&frame.jpeg_bytes);
+                        let now = Instant::now();
+                        last_changed = last_signature != Some(signature);
+                        if last_changed || now.duration_since(last_emit) >= HEARTBEAT {
+                            if let Ok(mut guard) = thread_state.lock() {
+                                guard.seq = guard.seq.wrapping_add(1);
+                                guard.latest = Some(FrameSnapshot {
+                                    jpeg_bytes: frame.jpeg_bytes.clone(),
+                                    seq: guard.seq,
+                                    captured_at: now,
+                                });
+                            }
+                            last_signature = Some(signature);
+                            last_emit = now;
+                        }
+                        last_jpeg = Some(frame.jpeg_bytes);
+                    }
+                    Ok(None) => {
+                        // Idle desktop: re-emit the last frame as a heartbeat so live
+                        // sessions still know what the screen looks like + elapsed time.
+                        let now = Instant::now();
+                        if now.duration_since(last_emit) >= HEARTBEAT {
+                            if let (Some(jpeg), Ok(mut guard)) = (&last_jpeg, thread_state.lock()) {
+                                guard.seq = guard.seq.wrapping_add(1);
+                                guard.latest = Some(FrameSnapshot {
+                                    jpeg_bytes: jpeg.clone(),
+                                    seq: guard.seq,
+                                    captured_at: now,
+                                });
+                                last_emit = now;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!("Continuous capture failed, reinitializing: {err}");
+                        cap = None;
+                        std::thread::sleep(Duration::from_millis(200));
+                        continue;
+                    }
+                }
+                // When the screen changes every capture, pace to target fps; when idle,
+                // the blocking AcquireNextFrame timeout already paces us.
+                if last_changed {
+                    std::thread::sleep(interval);
+                }
             }
+        });
 
-            Ok(())
-        })();
+        Self { state, running }
+    }
 
-        unsafe {
-            let _ = self.duplication.ReleaseFrame();
-        }
+    pub fn latest_frame(&self) -> Option<FrameSnapshot> {
+        self.state.lock().ok().and_then(|g| g.latest.clone())
+    }
 
-        copy_result?;
+    pub fn latest_jpeg(&self) -> Option<Vec<u8>> {
+        self.latest_frame().map(|f| f.jpeg_bytes)
+    }
 
-        let src_image = fr::images::ImageRef::new(
-            self.native_width,
-            self.native_height,
-            &self.rgb_buf,
-            fr::PixelType::U8x3,
-        )
-        .context("Create source image ref")?;
+    pub fn latest_seq(&self) -> u64 {
+        self.state.lock().ok().map(|g| g.seq).unwrap_or(0)
+    }
 
-        let resize_opts = fr::ResizeOptions::new()
-            .resize_alg(fr::ResizeAlg::Convolution(fr::FilterType::Bilinear));
-        self.resizer
-            .resize(&src_image, &mut self.dst_image, Some(&resize_opts))
-            .context("SIMD image resize failed")?;
+    pub fn stop(&self) {
+        self.running.store(false, Ordering::Relaxed);
+    }
+}
 
-        self.jpeg_buf.clear();
-        {
-            let mut cursor = Cursor::new(&mut self.jpeg_buf);
-            let mut encoder = JpegEncoder::new_with_quality(&mut cursor, self.jpeg_quality);
-            encoder
-                .encode(
-                    self.dst_image.buffer(),
-                    self.target_width,
-                    self.target_height,
-                    ExtendedColorType::Rgb8,
-                )
-                .context("JPEG encode failed")?;
-        }
+fn frame_signature(jpeg_bytes: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    jpeg_bytes.hash(&mut hasher);
+    hasher.finish()
+}
 
-        Ok(Some(CapturedFrame {
-            jpeg_bytes: self.jpeg_buf.clone(),
-            native_width: self.native_width,
-            native_height: self.native_height,
-            scaled_width: self.target_width,
-            scaled_height: self.target_height,
-        }))
+impl Drop for ContinuousFrameStream {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -250,6 +407,30 @@ impl DxgiCapturer {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn first_capture_skips_black_frame() {
+        let mut cap = DxgiCapturer::new(1280, 720, 80).expect("DXGI init");
+        let t0 = Instant::now();
+        let frame = cap
+            .capture_jpeg(250)
+            .expect("capture")
+            .expect("a frame should be available");
+        let decoded = image::load_from_memory(&frame.jpeg_bytes)
+            .expect("decode first frame")
+            .to_rgb8();
+        assert!(
+            decoded
+                .pixels()
+                .any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8),
+            "first frame is still entirely black"
+        );
+        println!(
+            "first frame: {}ms, {} KB",
+            t0.elapsed().as_millis(),
+            frame.jpeg_bytes.len() / 1024
+        );
+    }
 
     #[test]
     fn bench_capture_resolutions() {

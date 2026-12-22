@@ -4,31 +4,38 @@ use tokio::sync::mpsc;
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, Ellipse,
-    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, FF_SWISS, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
+    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    InvalidateRect, LineTo, MoveToEx, Polygon, RoundRect, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, FF_SWISS, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, GetSystemMetrics,
-    GetWindowLongPtrW, GetWindowTextW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetLayeredWindowAttributes, SetTimer, SetWindowDisplayAffinity,
-    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, CREATESTRUCTW,
-    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, LWA_COLORKEY, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY, WM_ERASEBKGND,
-    WM_PAINT, WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_LAYERED,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP, WS_VISIBLE,
+    AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowTextW, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetLayeredWindowAttributes, SetTimer,
+    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TrackPopupMenu, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HICON,
+    HWND_TOPMOST, LR_DEFAULTCOLOR, LWA_ALPHA, LWA_COLORKEY, MF_STRING, MSG, SM_CXSCREEN,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON, WDA_EXCLUDEFROMCAPTURE, WM_APP, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_RBUTTONUP, WM_SETFONT, WM_TIMER, WNDCLASSW,
+    WS_BORDER, WS_CHILD, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_TABSTOP,
+    WS_VISIBLE,
 };
 
 const HUD_WIDTH: i32 = 540;
 const PILL_TOP: i32 = 22;
 const PILL_HEIGHT: i32 = 54;
 const HUD_COMPACT_H: i32 = PILL_TOP + PILL_HEIGHT + 6; // 82px
-const HUD_EXPANDED_H: i32 = HUD_COMPACT_H + 206; // 288px
-const MARGIN_BOTTOM: i32 = 56;
+const HUD_EXPANDED_H: i32 = HUD_COMPACT_H + 242; // 324px
+const MARGIN_TOP: i32 = 12;
 const TIMER_ID: usize = 1;
 
 const ID_BTN_SETTINGS: usize = 101;
@@ -38,6 +45,14 @@ const ID_EDIT_URL: usize = 104;
 const ID_EDIT_MODEL: usize = 105;
 const ID_EDIT_KEY: usize = 106;
 const ID_BTN_APPLY: usize = 107;
+const ID_COMBO_STREAM: usize = 108;
+const ID_TRAY_TOGGLE: usize = 201;
+const ID_TRAY_SETTINGS: usize = 202;
+const ID_TRAY_EXIT: usize = 203;
+const WM_TRAYICON: u32 = WM_APP + 1;
+const TRAY_UID: u32 = 1;
+
+static COMET_ICO_BYTES: &[u8] = include_bytes!("../assets/commet.ico");
 
 // Transparent color key (never used in visible UI)
 const KEY_R: u8 = 3;
@@ -57,6 +72,7 @@ const ES_AUTOHSCROLL: u32 = 0x0080;
 #[derive(Clone, Debug)]
 pub struct EndpointConfig {
     pub is_ws: bool,
+    pub continuous_stream: bool,
     pub url: String,
     pub model: String,
     pub api_key: String,
@@ -70,6 +86,7 @@ struct HudState {
     tick: u32,
     expanded: bool,
     preset_idx: usize,
+    continuous_stream: bool,
     url: String,
     model: String,
     api_key: String,
@@ -78,9 +95,11 @@ struct HudState {
 struct WindowData {
     state: Arc<Mutex<HudState>>,
     config_tx: mpsc::UnboundedSender<EndpointConfig>,
+    tray_icon: HICON,
     btn_settings: HWND,
     btn_close: HWND,
     combo_preset: HWND,
+    combo_stream: HWND,
     edit_url: HWND,
     edit_model: HWND,
     edit_key: HWND,
@@ -117,6 +136,7 @@ impl HudHandle {
             tick: 0,
             expanded: false,
             preset_idx,
+            continuous_stream: initial_cfg.continuous_stream,
             url: initial_cfg.url,
             model: initial_cfg.model,
             api_key: initial_cfg.api_key,
@@ -140,16 +160,17 @@ impl HudHandle {
             RegisterClassW(&wc);
 
             let screen_w = GetSystemMetrics(SM_CXSCREEN);
-            let screen_h = GetSystemMetrics(SM_CYSCREEN);
             let x = ((screen_w - HUD_WIDTH) / 2).max(0);
-            let y = (screen_h - HUD_COMPACT_H - MARGIN_BOTTOM).max(0);
+            let y = MARGIN_TOP;
 
             let wdata = Box::new(WindowData {
                 state: thread_state,
                 config_tx,
+                tray_icon: HICON::default(),
                 btn_settings: HWND::default(),
                 btn_close: HWND::default(),
                 combo_preset: HWND::default(),
+                combo_stream: HWND::default(),
                 edit_url: HWND::default(),
                 edit_model: HWND::default(),
                 edit_key: HWND::default(),
@@ -182,7 +203,7 @@ impl HudHandle {
                 );
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                SetTimer(hwnd, TIMER_ID, 70, None);
+                SetTimer(hwnd, TIMER_ID, 110, None);
 
                 if let Ok(mut guard) = thread_hwnd.lock() {
                     *guard = Some(hwnd.0 as isize);
@@ -266,6 +287,7 @@ unsafe fn read_window_text(hwnd: HWND) -> String {
 unsafe fn set_drawer_visibility(wd: &WindowData, show: bool) {
     let cmd = if show { SW_SHOW } else { SW_HIDE };
     let _ = ShowWindow(wd.combo_preset, cmd);
+    let _ = ShowWindow(wd.combo_stream, cmd);
     let _ = ShowWindow(wd.edit_url, cmd);
     let _ = ShowWindow(wd.edit_model, cmd);
     let _ = ShowWindow(wd.edit_key, cmd);
@@ -295,9 +317,8 @@ unsafe fn resize_hud_window(hwnd: HWND, expanded: bool) {
         HUD_COMPACT_H
     };
     let screen_w = GetSystemMetrics(SM_CXSCREEN);
-    let screen_h = GetSystemMetrics(SM_CYSCREEN);
     let x = ((screen_w - HUD_WIDTH) / 2).max(0);
-    let y = (screen_h - new_h - MARGIN_BOTTOM).max(0);
+    let y = MARGIN_TOP;
     let _ = SetWindowPos(
         hwnd,
         HWND_TOPMOST,
@@ -307,6 +328,49 @@ unsafe fn resize_hud_window(hwnd: HWND, expanded: bool) {
         new_h,
         SWP_NOACTIVATE | SWP_NOZORDER,
     );
+}
+
+unsafe fn create_comet_hicon() -> HICON {
+    // ICO header (6 bytes) + 1 directory entry (16 bytes) = 22 bytes before PNG payload
+    if COMET_ICO_BYTES.len() > 22 {
+        if let Ok(icon) = CreateIconFromResourceEx(
+            &COMET_ICO_BYTES[22..],
+            true,
+            0x0003_0000,
+            32,
+            32,
+            LR_DEFAULTCOLOR,
+        ) {
+            return icon;
+        }
+    }
+    HICON::default()
+}
+
+unsafe fn tray_add(hwnd: HWND, icon: HICON) {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: WM_TRAYICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    let tip: Vec<u16> = "Commet - AI Computer-Use Agent".encode_utf16().collect();
+    let n = tip.len().min(nid.szTip.len().saturating_sub(1));
+    nid.szTip[..n].copy_from_slice(&tip[..n]);
+    let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+unsafe fn tray_remove(hwnd: HWND) {
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_UID,
+        ..Default::default()
+    };
+    let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -480,6 +544,39 @@ unsafe extern "system" fn wnd_proc(
             )
             .unwrap_or_default();
 
+            wd.combo_stream = CreateWindowExW(
+                Default::default(),
+                w!("COMBOBOX"),
+                w!(""),
+                WS_CHILD
+                    | WS_TABSTOP
+                    | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(CBS_DROPDOWNLIST),
+                110,
+                drawer_top + 138,
+                HUD_WIDTH - 134,
+                100,
+                hwnd,
+                windows::Win32::UI::WindowsAndMessaging::HMENU(ID_COMBO_STREAM as *mut _),
+                hinst,
+                None,
+            )
+            .unwrap_or_default();
+
+            for label in [w!("Per-Step Snapshot"), w!("Continuous Stream (Live)")] {
+                SendMessageW(
+                    wd.combo_stream,
+                    CB_ADDSTRING,
+                    WPARAM(0),
+                    LPARAM(label.as_ptr() as isize),
+                );
+            }
+            SendMessageW(
+                wd.combo_stream,
+                CB_SETCURSEL,
+                WPARAM(if snapshot.continuous_stream { 1 } else { 0 }),
+                LPARAM(0),
+            );
+
             wd.btn_apply = CreateWindowExW(
                 Default::default(),
                 w!("BUTTON"),
@@ -488,7 +585,7 @@ unsafe extern "system" fn wnd_proc(
                     | WS_TABSTOP
                     | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(BS_PUSHBUTTON),
                 HUD_WIDTH - 156,
-                drawer_top + 144,
+                drawer_top + 178,
                 132,
                 32,
                 hwnd,
@@ -502,6 +599,7 @@ unsafe extern "system" fn wnd_proc(
                 wd.btn_settings,
                 wd.btn_close,
                 wd.combo_preset,
+                wd.combo_stream,
                 wd.edit_url,
                 wd.edit_model,
                 wd.edit_key,
@@ -510,7 +608,30 @@ unsafe extern "system" fn wnd_proc(
                 SendMessageW(ctrl, WM_SETFONT, WPARAM(ui_font.0 as usize), LPARAM(1));
             }
             set_drawer_visibility(wd, false);
+            wd.tray_icon = create_comet_hicon();
+            if !wd.tray_icon.is_invalid() {
+                tray_add(hwnd, wd.tray_icon);
+            }
 
+            LRESULT(0)
+        }
+        WM_TRAYICON => {
+            let ev = lparam.0 as u32;
+            if ev == WM_LBUTTONUP {
+                let visible = IsWindowVisible(hwnd).as_bool();
+                let _ = ShowWindow(hwnd, if visible { SW_HIDE } else { SW_SHOWNOACTIVATE });
+            } else if ev == WM_RBUTTONUP {
+                if let Ok(menu) = CreatePopupMenu() {
+                    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_TOGGLE, w!("Show / Hide HUD"));
+                    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_SETTINGS, w!("Settings"));
+                    let _ = AppendMenuW(menu, MF_STRING, ID_TRAY_EXIT, w!("Exit Commet"));
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
+                    let _ = DestroyMenu(menu);
+                }
+            }
             LRESULT(0)
         }
         WM_COMMAND => {
@@ -523,9 +644,23 @@ unsafe extern "system" fn wnd_proc(
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
 
             match id {
-                ID_BTN_CLOSE => {
-                    eprintln!("\n[commet] Closed from HUD.");
+                ID_BTN_CLOSE | ID_TRAY_EXIT => {
+                    tray_remove(hwnd);
+                    eprintln!("\n[commet] Closed from HUD/Tray.");
                     std::process::exit(0);
+                }
+                ID_TRAY_TOGGLE => {
+                    let visible = IsWindowVisible(hwnd).as_bool();
+                    let _ = ShowWindow(hwnd, if visible { SW_HIDE } else { SW_SHOWNOACTIVATE });
+                }
+                ID_TRAY_SETTINGS => {
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                    if let Ok(mut s) = wd.state.lock() {
+                        s.expanded = true;
+                    }
+                    resize_hud_window(hwnd, true);
+                    set_drawer_visibility(wd, true);
+                    let _ = InvalidateRect(hwnd, None, true);
                 }
                 ID_BTN_SETTINGS => {
                     let expanded = if let Ok(mut s) = wd.state.lock() {
@@ -546,6 +681,9 @@ unsafe extern "system" fn wnd_proc(
                 ID_BTN_APPLY => {
                     let idx = SendMessageW(wd.combo_preset, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0
                         as usize;
+                    let stream_idx =
+                        SendMessageW(wd.combo_stream, CB_GETCURSEL, WPARAM(0), LPARAM(0)).0 as usize;
+                    let continuous_stream = stream_idx == 1;
                     let url = read_window_text(wd.edit_url);
                     let model = read_window_text(wd.edit_model);
                     let api_key = read_window_text(wd.edit_key);
@@ -553,16 +691,31 @@ unsafe extern "system" fn wnd_proc(
 
                     if let Ok(mut s) = wd.state.lock() {
                         s.preset_idx = idx;
+                        s.continuous_stream = continuous_stream;
                         s.url = url.clone();
                         s.model = model.clone();
                         s.api_key = api_key.clone();
                         s.expanded = false;
                         s.status = "CONNECTED".to_string();
-                        s.step_info = format!("Endpoint: {model}");
+                        s.step_info = format!(
+                            "{} • {}",
+                            model,
+                            if continuous_stream { "Live Stream" } else { "Snapshot" }
+                        );
                     }
+
+                    // Persist endpoint + API key so restarting Commet keeps the user's setup.
+                    crate::config::persist_endpoint(
+                        is_ws,
+                        continuous_stream,
+                        &url,
+                        &model,
+                        &api_key,
+                    );
 
                     let _ = wd.config_tx.send(EndpointConfig {
                         is_ws,
+                        continuous_stream,
                         url,
                         model,
                         api_key,
@@ -589,7 +742,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let screen_hdc = BeginPaint(hwnd, &mut ps);
 
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
             let snapshot = if !ptr.is_null() {
@@ -603,6 +756,11 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 HUD_COMPACT_H
             };
+
+            // Offscreen double-buffer to eliminate all GDI flicker
+            let hdc = CreateCompatibleDC(screen_hdc);
+            let mem_bmp = CreateCompatibleBitmap(screen_hdc, HUD_WIDTH, cur_h);
+            let old_bmp = SelectObject(hdc, mem_bmp);
 
             // Clear entire window with transparent color key
             let key_brush = CreateSolidBrush(rgb(KEY_R, KEY_G, KEY_B));
@@ -805,6 +963,7 @@ unsafe extern "system" fn wnd_proc(
                     ("Endpoint:", drawer_top + 39),
                     ("Model:", drawer_top + 73),
                     ("API Key:", drawer_top + 107),
+                    ("Screen:", drawer_top + 141),
                 ] {
                     let mut lw = to_wide(lbl);
                     let mut rl = RECT {
@@ -821,16 +980,21 @@ unsafe extern "system" fn wnd_proc(
             let _ = DeleteObject(status_font);
             let _ = DeleteObject(msg_font);
 
+            let _ = BitBlt(screen_hdc, 0, 0, HUD_WIDTH, cur_h, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, old_bmp);
+            let _ = DeleteObject(mem_bmp);
+            let _ = DeleteDC(hdc);
+
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
-        WM_CLOSE => {
+        WM_CLOSE | WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_ID);
-            PostQuitMessage(0);
-            LRESULT(0)
-        }
-        WM_DESTROY => {
-            let _ = KillTimer(hwnd, TIMER_ID);
+            tray_remove(hwnd);
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowData;
+            if !ptr.is_null() && !(*ptr).tray_icon.is_invalid() {
+                let _ = DestroyIcon((*ptr).tray_icon);
+            }
             PostQuitMessage(0);
             LRESULT(0)
         }

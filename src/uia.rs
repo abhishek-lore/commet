@@ -7,15 +7,32 @@ use windows::Win32::UI::Accessibility::{
     UIA_HyperlinkControlTypeId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
     UIA_TabItemControlTypeId,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowTextW, SM_CXSCREEN, SM_CYSCREEN,
 };
+
+static SNAPSHOT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct InFlightGuard;
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        SNAPSHOT_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
 
 /// Extracts a compact list of visible interactive UI elements from the foreground window
 /// using Windows UI Automation (`IUIAutomation`), mapped to normalized `[0..1000]` coordinates.
 /// Mirrors how Skydive pairs Screen Recording with macOS `AXUIElement` for exact click targets.
 #[allow(non_upper_case_globals)]
 pub fn snapshot_foreground_ui(max_elements: usize) -> String {
+    // If a previous UIA walk is still stuck on a hung app, skip spawning more blocked threads.
+    if SNAPSHOT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+        return String::new();
+    }
+    let _in_flight = InFlightGuard;
+
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
