@@ -41,11 +41,12 @@ action records if safety-flagged. Commet keeps capture purely in memory.
 | --- | --- |
 | Continuous desktop awareness | `capture::ContinuousFrameStream` captures up to 8 fps via DXGI, publishes **change-gated** frames (JPEG hash dedup) with a 1.5 s heartbeat and timestamps. Live frames are pushed to WebSocket sessions both while idle and while a task executes; `agent` waits for frames captured *after* the previous action so it never reasons about a stale screen. |
 | Annotations on screen | `AgentAction::Annotate` + `canvas.rs` transparent, click-through, capture-excluded overlay draws arrows, circles, rects, and text with custom colors; visible in the foreground. |
-| User input wins / barge-in | Background VAD + concurrent STT while a task runs; verified wake-word barge-in cancels the current task and starts the new command. `F12` / `Ctrl+Alt+X` kill-switch. |
+| User input wins / barge-in | Background VAD + concurrent STT while a task runs; verified wake-word barge-in cancels the current task and starts the new command. `F12` / `Ctrl+Alt+X` triggers a cooperative shutdown instead of an abrupt `process::exit`. |
 | Start acting promptly | Fast cancel-on-barge-in, 200 ms stream pump, low settle delay, UIA snapshot capped at 900 ms, persistent DXGI capturer, HTTP/2 keep-alive. |
 | Synchronous safety probe | `agent::unsafe_shell_reason` blocks destructive OS-level shell commands before execution; `agent::looks_like_refusal` rejects excuse/refusal `done` summaries; `vision::verify_done` re-inspects a fresh post-completion screenshot and rejects false completion (up to 3 retries). |
 | Honest completion | A task is only logged `Goal complete` after passing refusal detection and visual verification; otherwise it is retried or reported `FAILED` / `NOT DONE`. |
-| Credential continuity | HUD **Apply & Connect** persists endpoint, model, API key, transport, and stream mode to `%APPDATA%\commet\config.json` (atomic write); startup restores them, CLI flags/env still override. |
+| Credential continuity | HUD Connection drawer **Apply & Connect** persists endpoint, model, API key, transport, and stream mode to `%APPDATA%\commet\config.json` (atomic write); startup restores them, CLI flags/env still override. |
+| Recoverable HUD / clean lifecycle | Dark-glass HUD (`src/hud/`) runs on one GUI thread with a tray icon, `PerMonitorV2` manifest + `WM_DPICHANGED` handling, graceful `WM_CLOSE` → `DestroyWindow` → `WM_QUIT`, panic guards, and `%APPDATA%\commet\crash.log` diagnostics. |
 
 ### Mona Lisa false-done diagnosis
 
@@ -109,6 +110,118 @@ Implementation plan for phase 2:
 4. Optional: local wake-word/VAD gate before upstream audio to save quota.
 5. User-takeover detection (pause when the user moves the mouse or types) needs
    injected-input tagging; defer until transport is live-tested.
+
+## 4. HUD, tray, and lifecycle hardening (2026-12-23)
+
+### What looked like a crash
+The live log for the last session ended cleanly at `05:46:44Z` with exit code 0
+after the voice phrase "close yourself". No panic, WER dump, or crash log
+existed. The real failures were lifecycle and visibility bugs:
+
+- Closing the HUD via its `X` button, tray Exit, or the `F12` hook called
+  `std::process::exit(0)` (or dropped the window through an incomplete
+  `WM_CLOSE` path), bypassing cleanup and sometimes terminating mid-work.
+- If the tray icon was missing or Explorer restarted, a hidden HUD could never
+  be reopened because there was no `TaskbarCreated` handling.
+- A closed audio channel broke the voice loop instead of reporting an error and
+  exiting cleanly.
+
+### Replacement architecture
+- `src/hud/{state,layout,render,tray,window,mod}.rs` replaces the monolithic
+  `src/overlay.rs`. One GUI thread owns every window, GDI handle, and tray call;
+  agent threads only update mutex-guarded `HudState` and post `WM_APP_UPDATE`.
+- **Dark-glass Skydive-style pill/drawer** with cached GDI resources and a
+  compatible-bitmap back buffer; animated waveform/status badge; provider and
+  stream chips; native EDIT fields with dark theming; hover/press/focus states;
+  DPI-scaled geometry with `WM_DPICHANGED`.
+- **Tray integration:** left-click shows/reopens; right-click offers Show HUD /
+  Settings... / Hide HUD to Tray / Exit Commet. Hiding is refused unless the tray
+  icon is actually registered; `TaskbarCreated` re-adds the icon after an
+  Explorer restart; a 2 s watchdog retries registration while hidden; a one-time
+  balloon explains how to reopen.
+- **Cooperative shutdown:** tray Exit sets the watch channel and posts
+  `WM_CLOSE`; `F12`/`Ctrl+Alt+X` only sets the request after releasing held
+  inputs. Main/agent loops select on `hud.wait_for_exit()`, HUD `WM_CLOSE`
+  destroys the window, `WM_DESTROY` removes the tray icon, and the HUD thread is
+  joined before exit. The GUI thread and window procedure are panic-guarded.
+- **Installable DPI/awareness:** `assets/commet.exe.manifest` embeds
+  `PerMonitorV2` (`dpiAwareness`) plus `dpiAware true/pm` fallback, long-path
+  awareness, and `asInvoker`; `enable_per_monitor_dpi()` verifies/changes the
+  effective context at startup.
+- **Diagnostics:** `src/diagnostics.rs` installs a panic hook and writes
+  timestamped lifecycle/tray/settings/exit events to `%APPDATA%\commet\crash.log`
+  (`COMMET_CRASH_LOG` override); local logs/config remain gitignored.
+- **Retries:** `src/vision.rs` adds bounded exponential backoff (4 attempts,
+  honoring numeric `Retry-After`) for transient 429/5xx/transport failures.
+- **Settings persistence:** `config::persist_endpoint(...) -> Result<()>` is now
+  surfaced in the HUD error footer if saving fails, instead of being silently
+  logged and ignored.
+
+## 5. Smooth pointer control, drawing, and compact HUD (2026-12-24)
+
+- **Pointer actuation (`src/input.rs`):** every click/double/right click eases to
+  its target in small `SendInput` absolute moves, pauses for hover/focus to
+  settle, then holds the button for 38–60 ms before release. Drag presses at the
+  exact start, holds, traces an eased pixel path, and releases at the end so
+  Paint strokes, sliders, and selections receive the full movement rather than
+  two teleport jumps.
+- **Freehand `stroke` action:** `{"action":"stroke","points":[[x,y],...]}` (2–96
+  points, prompt recommends 2–48) is converted into a Catmull-Rom curve and
+  traced at steady speed (~11 ms per move), giving smooth brush/pencil strokes.
+  `move` now moves the real cursor, not only the annotation overlay.
+- **Scrolling:** `scroll` accepts optional `x`,`y`; the pointer glides over that
+  pane, emits wheel notches one at a time, then restores the user's cursor.
+  Legacy `{action:"scroll",delta}` payloads still work and scroll at the current
+  cursor (or the last pointer target) — the old jump-to-screen-center hack is
+  gone.
+- **No duplicate launches, no console flashes:** `launch_target` first
+  enumerates visible top-level windows (excluding Commet itself), matches
+  process executable names first, and only falls back to whole-app title
+  suffixes (never loose substrings, so a tab titled "How to paint..." is not
+  mistaken for Paint). For argument-less launches of an already-open app
+  (Paint, Notepad, Chrome, Explorer, etc.) it restores and foregrounds the
+  existing window instead of spawning another; explicit args still launch
+  normally. Store/MSIX targets such as Notepad are resolved through their
+  `%LOCALAPPDATA%\Microsoft\WindowsApps\<stem>.exe` execution alias before
+  `ShellExecuteW` so they activate inside their package instead of failing on
+  missing package runtime DLLs. The agent additionally enforces a recent-launch
+  cooldown (12 s) and routes simple shell app launches (`Start-Process notepad`,
+  `start notepad`, `cmd /c start notepad`, bare `notepad.exe`) through the same
+  `launch_target` path, including repeated-launch prompt warnings and loop
+  detection. General shell commands run through `powershell.exe` with
+  `CREATE_NO_WINDOW` (no PowerShell/cmd console flash) and short cooldown
+  suppression for identical commands.
+- **Drawing prompt:** the system prompt no longer suggests downloading a
+  reference image for drawing tasks. It now requires native Paint strokes/drags
+  built in layers and forbids image download/import unless the user explicitly
+  asks to import one. Planning `max_tokens` is raised to 1024 for stroke batches.
+- **Compact HUD:** pill reduced to 360×68 logical px (was 560×90), expanded
+  drawer to 360×360 logical px (was 560×432): 450×85 / 450×450 physical at 125%
+  DPI. Type scale, badge, buttons, fields, chips, and spacing were tightened
+  together; the compact pill's step readout shows only its leading segment
+  (e.g. `Step 3/30`) so status and progress never collide.
+- **Focused form fields / Gmail compose:** the UIA tree marks the
+  keyboard-focused element with `FOCUSED` and emits a first-class
+  `FocusedElement:` line even when Gmail/Chrome's focused compose field falls
+  past the first-300-element walk. The user prompt highlights that focused
+  control, instructs the model to type into focused fields instead of clicking
+  them again, and warns on repeated clicks (including slight coordinate
+  jitter) and repeated click→type cycles. The agent stuck-loop breaker uses the
+  same semantic checks so repeated Subject/To/Body clicks cannot loop forever.
+- **Ground-truth task record, scope, exact typing, settle timing, and
+  planning:** each task records the user request plus every
+  executed/skipped/blocked action and current ActiveWindow/FocusedElement
+  observation (`TaskRecord`), surfaces the latest entries to the model and
+  verifier, and mirrors them as `task` events in the diagnostics log. Launch
+  and shell app-launch actions are rejected unless the goal names or clearly
+  implies that app, so "type hello" cannot open Notepad. Long/partial type
+  retries are deduplicated against text already injected into the focused
+  field (preventing `hellollo`), and `type_text` is verified to emit exactly
+  one keydown/keyup pair per character. Action-specific settle floors
+  (type 450 ms, click 260 ms, drag/scroll ~220 ms, hotkey 350 ms, navigation
+  900 ms, launch 1200 ms) gate the next screenshot/stream frame. The model
+  returns a concise `thought` plan with its actions, Gemini uses low
+  reasoning effort, and the previous thought is carried into the task record.
 
 ## Sources
 

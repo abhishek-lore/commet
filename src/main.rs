@@ -1,21 +1,24 @@
+#![cfg_attr(all(not(debug_assertions), not(test)), windows_subsystem = "windows")]
+
 mod agent;
 mod canvas;
 mod capture;
 mod config;
+mod diagnostics;
+mod hud;
 mod input;
-mod overlay;
 mod uia;
 mod vision;
 mod voice;
 
-use anyhow::{bail, Result};
+use anyhow::Result;
 use canvas::CanvasHandle;
 use capture::{ContinuousFrameStream, DxgiCapturer};
 use clap::{Parser, ValueEnum};
-use overlay::{EndpointConfig, HudHandle};
+use hud::{EndpointConfig, HudHandle};
 use reqwest::Client;
 use std::time::Duration;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use vision::VisionClient;
 
@@ -108,11 +111,24 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    // Enable per-monitor DPI awareness before creating any window (the HUD
+    // queries DPI during creation and handles WM_DPICHANGED afterwards).
+    let dpi_aware = input::enable_per_monitor_dpi();
+    diagnostics::install_panic_hook();
+    diagnostics::append_event(
+        "app",
+        &format!(
+            "startup pid={} dpi_awareness_v2={dpi_aware} system_dpi={}",
+            std::process::id(),
+            unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() }
+        ),
+    );
+
     let cli = Cli::parse();
     input::spawn_kill_switch_hook();
-    if !cli.voice && cli.goal.is_none() {
-        bail!("Provide --goal \"...\" or enable --voice mode");
-    }
+    // Double-clicking the release executable (or launching it with no
+    // arguments) opens the GUI HUD directly in voice mode instead of failing.
+    let voice_mode = cli.voice || cli.goal.is_none();
 
     // Restore previously saved HUD settings (endpoint, model, stream mode, API key).
     // Explicit CLI flags / env vars always override the saved values.
@@ -203,23 +219,25 @@ async fn main() -> Result<()> {
         VisionClient::new_http(active_url.clone(), active_key.clone(), active_model.clone())?
     };
 
-    if cli.voice {
+    if voice_mode {
         let (hud, mut cfg_rx) = HudHandle::spawn("Listening for voice command...", initial_cfg);
         let canvas = CanvasHandle::spawn();
         let mut rx = voice::spawn_vad_listener(cli.vad_threshold)?;
-        let stt_http = Client::builder()
-            .timeout(Duration::from_secs(20))
-            .build()?;
+        let stt_http = Client::builder().timeout(Duration::from_secs(20)).build()?;
+        diagnostics::append_event("app", "voice mode started");
 
         info!("Silent voice mode active (no TTS). Speak a command or press F12 to quit.");
         let mut pending_wav: Option<Vec<u8>> = None;
         let mut pending_goal: Option<String> = None;
         let mut frame_capturer: Option<DxgiCapturer> = None;
         let mut last_pushed_seq: u64 = 0;
-        loop {
-            if input::is_kill_switch_pressed() {
-                warn!("Kill-switch (F12) pressed. Exiting voice mode.");
-                break;
+        'voice: loop {
+            if input::is_kill_switch_pressed() || hud.exit_requested() {
+                info!("Shutdown requested while waiting for voice command.");
+                diagnostics::append_event("exit", "voice loop exit requested while idle");
+                hud.update("CLOSING", "Shutting down", "Goodbye");
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                break 'voice;
             }
 
             let transcribe_result = if let Some(goal) = pending_goal.take() {
@@ -229,6 +247,13 @@ async fn main() -> Result<()> {
                     w
                 } else {
                     tokio::select! {
+                        _ = hud.wait_for_exit() => {
+                            info!("Shutdown requested while waiting for voice command.");
+                            diagnostics::append_event("exit", "exit requested in voice idle select");
+                            hud.update("CLOSING", "Shutting down", "Goodbye");
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            break 'voice;
+                        }
                         Some(new_cfg) = cfg_rx.recv() => {
                             info!(url = %new_cfg.url, model = %new_cfg.model, is_ws = new_cfg.is_ws, "Applying live HUD endpoint");
                             let rebuilt = if new_cfg.is_ws {
@@ -265,8 +290,16 @@ async fn main() -> Result<()> {
                             continue;
                         }
                         maybe_wav = rx.recv() => {
-                            let Some(w) = maybe_wav else { break; };
-                            w
+                            match maybe_wav {
+                                Some(w) => w,
+                                None => {
+                                    error!("Voice audio input channel closed; exiting voice mode.");
+                                    diagnostics::append_event("voice", "audio input channel closed");
+                                    hud.update("ERROR", "Microphone stream ended", "Exiting voice mode");
+                                    tokio::time::sleep(Duration::from_millis(350)).await;
+                                    break 'voice;
+                                }
+                            }
                         }
                         _ = tokio::time::sleep(Duration::from_millis(200)) => {
                             // Stream only newly changed frames (plus heartbeat) to live sessions.
@@ -284,7 +317,11 @@ async fn main() -> Result<()> {
                     }
                 };
 
-                hud.update("TRANSCRIBING...", "Processing spoken command", "Silent mode (no TTS)");
+                hud.update(
+                    "TRANSCRIBING...",
+                    "Processing spoken command",
+                    "Silent mode (no TTS)",
+                );
                 let maybe_res = {
                     let fut = voice::transcribe_wav(
                         &stt_http,
@@ -296,6 +333,13 @@ async fn main() -> Result<()> {
                     tokio::pin!(fut);
                     tokio::select! {
                         res = &mut fut => Some(res),
+                        _ = hud.wait_for_exit() => {
+                            info!("Shutdown requested during transcription.");
+                            diagnostics::append_event("exit", "exit requested during transcription");
+                            hud.update("CLOSING", "Shutting down", "Goodbye");
+                            tokio::time::sleep(Duration::from_millis(350)).await;
+                            break 'voice;
+                        }
                         Some(next_wav) = rx.recv() => {
                             warn!("Voice barge-in during transcription; switching to new utterance.");
                             pending_wav = Some(next_wav);
@@ -311,7 +355,11 @@ async fn main() -> Result<()> {
                         Some(cmd) => Ok(cmd),
                         None => {
                             info!(%raw_goal, "Ignored audio (missing wake word)");
-                            hud.update("LISTENING...", "Say wake word + command", "Press F12 or say 'exit commet'");
+                            hud.update(
+                                "LISTENING...",
+                                "Say wake word + command",
+                                "Press F12 or say 'exit commet'",
+                            );
                             continue;
                         }
                     },
@@ -321,7 +369,6 @@ async fn main() -> Result<()> {
 
             match transcribe_result {
                 Ok(goal) => {
-
                     let lower = goal.trim().trim_end_matches('.').to_ascii_lowercase();
                     if matches!(
                         lower.as_str(),
@@ -335,16 +382,21 @@ async fn main() -> Result<()> {
                             | "close yourself"
                     ) {
                         info!(%goal, "Voice exit command received; closing.");
+                        diagnostics::append_event("exit", &format!("voice command: {goal}"));
                         hud.update("CLOSING", "Exiting voice mode", "Goodbye");
                         tokio::time::sleep(Duration::from_millis(600)).await;
-                        break;
+                        break 'voice;
                     }
                     if matches!(
                         lower.as_str(),
                         "clear" | "clear screen" | "clear drawings" | "clear overlay"
                     ) {
                         canvas.clear();
-                        hud.update("LISTENING...", "Screen cleared", "Press F12 or say 'exit commet'");
+                        hud.update(
+                            "LISTENING...",
+                            "Screen cleared",
+                            "Press F12 or say 'exit commet'",
+                        );
                         continue;
                     }
                     if matches!(lower.as_str(), "stop" | "cancel" | "abort") {
@@ -382,6 +434,13 @@ async fn main() -> Result<()> {
                     let mut barge_in_flight = false;
                     loop {
                         tokio::select! {
+                            _ = hud.wait_for_exit() => {
+                                warn!("Shutdown requested while task is running; interrupting.");
+                                diagnostics::append_event("exit", "interrupted running task");
+                                hud.update("ABORTED", "Shutdown requested", "Stopping engine");
+                                tokio::time::sleep(Duration::from_millis(350)).await;
+                                break 'voice;
+                            }
                             res = &mut run_fut => {
                                 if let Err(err) = res {
                                     warn!("Execution error: {err:#}");
@@ -439,13 +498,19 @@ async fn main() -> Result<()> {
                 }
                 Err(err) => {
                     info!("Ignored audio ({err:#})");
-                    hud.update("LISTENING...", "Waiting for voice command...", "Press F12 or say 'exit commet'");
+                    hud.update(
+                        "LISTENING...",
+                        "Waiting for voice command...",
+                        "Press F12 or say 'exit commet'",
+                    );
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
         }
+        diagnostics::append_event("app", "voice mode exiting");
         canvas.close();
         hud.close();
+        diagnostics::append_event("app", "shutdown complete");
         return Ok(());
     }
 
@@ -460,10 +525,21 @@ async fn main() -> Result<()> {
         target_height: cli.target_height,
         jpeg_quality: cli.jpeg_quality,
     };
+    diagnostics::append_event("app", "goal mode started");
 
-    let res = agent::run_loop(cfg, &vision, &hud, &canvas, active_stream.as_ref()).await;
+    let res = tokio::select! {
+        res = agent::run_loop(cfg, &vision, &hud, &canvas, active_stream.as_ref()) => res,
+        _ = hud.wait_for_exit() => {
+            warn!("Shutdown requested while task is running; interrupting.");
+            diagnostics::append_event("exit", "interrupted headless goal");
+            hud.update("ABORTED", "Shutdown requested", "Stopping engine");
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            Ok(())
+        }
+    };
     canvas.close();
     hud.close();
+    diagnostics::append_event("app", "shutdown complete");
     res
 }
 

@@ -90,7 +90,8 @@ struct CanvasData {
 impl CanvasHandle {
     pub fn spawn() -> Self {
         let items: Arc<Mutex<Vec<DrawAnnotation>>> = Arc::new(Mutex::new(Vec::new()));
-        let cursor: Arc<Mutex<Option<(f32, f32, bool)>>> = Arc::new(Mutex::new(Some((500.0, 500.0, false))));
+        let cursor: Arc<Mutex<Option<(f32, f32, bool)>>> =
+            Arc::new(Mutex::new(Some((500.0, 500.0, false))));
         let hwnd_store: Arc<Mutex<Option<isize>>> = Arc::new(Mutex::new(None));
         let screen_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(1) };
         let screen_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(1) };
@@ -245,7 +246,13 @@ fn norm_y(y: f32, screen_h: i32) -> i32 {
     ((y.clamp(0.0, 1000.0) / 1000.0) * screen_h as f32).round() as i32
 }
 
-unsafe fn draw_label_badge(hdc: windows::Win32::Graphics::Gdi::HDC, x: i32, y: i32, text: &str, col: COLORREF) {
+unsafe fn draw_label_badge(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    x: i32,
+    y: i32,
+    text: &str,
+    col: COLORREF,
+) {
     if text.trim().is_empty() {
         return;
     }
@@ -397,7 +404,8 @@ unsafe extern "system" fn canvas_wnd_proc(
                             let col = parse_color(color.as_deref());
                             let cx = norm_x(*x, data.screen_w);
                             let cy = norm_y(*y, data.screen_h);
-                            let rad = ((r.clamp(8.0, 250.0) / 1000.0) * data.screen_w as f32).round() as i32;
+                            let rad = ((r.clamp(8.0, 250.0) / 1000.0) * data.screen_w as f32)
+                                .round() as i32;
 
                             let pen = CreatePen(PS_SOLID, 4, col);
                             let op = SelectObject(hdc, pen);
@@ -464,11 +472,26 @@ unsafe extern "system" fn canvas_wnd_proc(
                     let pts = [
                         POINT { x: px, y: py },
                         POINT { x: px, y: py + 24 },
-                        POINT { x: px + 6, y: py + 18 },
-                        POINT { x: px + 11, y: py + 27 },
-                        POINT { x: px + 15, y: py + 25 },
-                        POINT { x: px + 10, y: py + 16 },
-                        POINT { x: px + 17, y: py + 16 },
+                        POINT {
+                            x: px + 6,
+                            y: py + 18,
+                        },
+                        POINT {
+                            x: px + 11,
+                            y: py + 27,
+                        },
+                        POINT {
+                            x: px + 15,
+                            y: py + 25,
+                        },
+                        POINT {
+                            x: px + 10,
+                            y: py + 16,
+                        },
+                        POINT {
+                            x: px + 17,
+                            y: py + 16,
+                        },
                     ];
                     let _ = Polygon(hdc, &pts);
                     SelectObject(hdc, ob);

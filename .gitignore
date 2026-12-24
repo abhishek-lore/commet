@@ -4,7 +4,8 @@
 .env.*
 !.env.example
 *.log
-# Local app settings / credentials (including API keys)
+# Local app diagnostics / settings / credentials (including API keys)
+crash.log
 commet-config.json
 config.json
 config.local.json

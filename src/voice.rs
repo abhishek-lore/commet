@@ -16,9 +16,7 @@ const TARGET_SAMPLE_RATE: u32 = 16_000;
 /// Captures microphone audio via WASAPI (`cpal`), applies adaptive-threshold VAD
 /// to ignore ambient background noise, and emits complete 16kHz mono WAV utterances
 /// purely in memory (zero disk writes).
-pub fn spawn_vad_listener(
-    energy_threshold: f32,
-) -> Result<mpsc::UnboundedReceiver<Vec<u8>>> {
+pub fn spawn_vad_listener(energy_threshold: f32) -> Result<mpsc::UnboundedReceiver<Vec<u8>>> {
     let (tx, rx) = mpsc::unbounded_channel();
 
     let host = cpal::default_host();
@@ -150,17 +148,9 @@ impl Biquad {
         let alpha = w0.sin() / (2.0 * q);
         let a0 = 1.0 + alpha;
         let (b0, b1, b2) = if highpass {
-            (
-                (1.0 + cos_w0) / 2.0,
-                -(1.0 + cos_w0),
-                (1.0 + cos_w0) / 2.0,
-            )
+            ((1.0 + cos_w0) / 2.0, -(1.0 + cos_w0), (1.0 + cos_w0) / 2.0)
         } else {
-            (
-                (1.0 - cos_w0) / 2.0,
-                1.0 - cos_w0,
-                (1.0 - cos_w0) / 2.0,
-            )
+            ((1.0 - cos_w0) / 2.0, 1.0 - cos_w0, (1.0 - cos_w0) / 2.0)
         };
         (
             b0 / a0,
@@ -256,10 +246,7 @@ impl VadState {
     fn resample_into(in_rate: u32, acc: &mut f32, mono: &[f32], out: &mut Vec<i16>) {
         out.clear();
         if in_rate == TARGET_SAMPLE_RATE {
-            out.extend(
-                mono.iter()
-                    .map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16),
-            );
+            out.extend(mono.iter().map(|s| (s.clamp(-1.0, 1.0) * 32767.0) as i16));
             return;
         }
 
@@ -441,7 +428,9 @@ pub async fn transcribe_wav(
         if !api_key.is_empty() {
             req = req.bearer_auth(api_key);
         }
-        req.send().await.context("Audio transcription request failed")?
+        req.send()
+            .await
+            .context("Audio transcription request failed")?
     };
 
     for delay_ms in [450u64, 900u64] {
@@ -472,7 +461,10 @@ pub async fn transcribe_wav(
         bail!("Audio transcription endpoint returned HTTP {status}: {snippet}");
     }
 
-    let payload: serde_json::Value = resp.json().await.context("Invalid JSON from transcription")?;
+    let payload: serde_json::Value = resp
+        .json()
+        .await
+        .context("Invalid JSON from transcription")?;
     let text = payload["choices"][0]["message"]["content"]
         .as_str()
         .unwrap_or("")
@@ -505,9 +497,7 @@ mod tests {
     fn tone(freq: f32, amp: f32, seconds: f32) -> Vec<f32> {
         let n = (48_000.0 * seconds) as usize / CHUNK * CHUNK;
         (0..n)
-            .map(|i| {
-                amp * (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin()
-            })
+            .map(|i| amp * (2.0 * std::f32::consts::PI * freq * i as f32 / 48_000.0).sin())
             .collect()
     }
 

@@ -88,8 +88,7 @@ pub fn save(settings: &SavedSettings) -> Result<()> {
 pub fn save_to(path: &Path, settings: &SavedSettings) -> Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
     }
     let json = serde_json::to_string_pretty(settings)?;
@@ -107,16 +106,14 @@ pub fn persist_endpoint(
     url: &str,
     model: &str,
     api_key: &str,
-) {
+) -> Result<()> {
     let mut settings = load().unwrap_or_default();
     settings.is_ws = is_ws;
     settings.continuous_stream = continuous_stream;
     settings.url = url.to_string();
     settings.model = model.to_string();
     settings.api_key = api_key.to_string();
-    if let Err(err) = save(&settings) {
-        tracing::warn!("Failed to save settings: {err:#}");
-    }
+    save(&settings)
 }
 
 #[cfg(test)]

@@ -2,8 +2,8 @@ use anyhow::{Context, Result};
 use fast_image_resize as fr;
 use image::codecs::jpeg::JpegEncoder;
 use image::ExtendedColorType;
-use std::io::Cursor;
 use std::hash::{Hash, Hasher};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,7 +12,7 @@ use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -101,7 +101,9 @@ impl DxgiCapturer {
         unsafe {
             let dxgi_device: IDXGIDevice = device.cast().context("Cast to IDXGIDevice")?;
             let adapter = dxgi_device.GetAdapter().context("Get DXGI adapter")?;
-            let output = adapter.EnumOutputs(0).context("Enumerate primary DXGI output")?;
+            let output = adapter
+                .EnumOutputs(0)
+                .context("Enumerate primary DXGI output")?;
             let output1: IDXGIOutput1 = output.cast().context("Cast to IDXGIOutput1")?;
             output1
                 .DuplicateOutput(device)
@@ -420,9 +422,7 @@ mod tests {
             .expect("decode first frame")
             .to_rgb8();
         assert!(
-            decoded
-                .pixels()
-                .any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8),
+            decoded.pixels().any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8),
             "first frame is still entirely black"
         );
         println!(
